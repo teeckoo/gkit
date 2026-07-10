@@ -1541,21 +1541,30 @@ mod tests {
 
     // --- R7 submodule-pins ---
     //
-    // Commands (all in dir `/x`, gitmodules at `/x/.gitmodules`) except show-ref /
-    // merge-base which run in the child `/x/sub`. A happy fixture:
+    // Commands run in dir `/x` (gitmodules at `d()/.gitmodules`) except show-ref /
+    // merge-base, which run in the child `/x/sub`. The `-f <path>` arg is built the
+    // SAME way the production code builds it — `d().join(".gitmodules")` — because
+    // `Path::join` yields `\` on Windows and FakeGit keys args verbatim (no separator
+    // normalization); hardcoding `/x/.gitmodules` would mismatch on Windows (this is
+    // the bug that reddened windows-latest CI on the first R7 push).
+    fn gm_regexp() -> String {
+        format!(
+            r"config -f {} --get-regexp ^submodule\..*\.path$",
+            d().join(".gitmodules").to_string_lossy()
+        )
+    }
+    fn gm_branch(name: &str) -> String {
+        format!(
+            "config -f {} --get submodule.{name}.branch",
+            d().join(".gitmodules").to_string_lossy()
+        )
+    }
+
     fn pins_happy() -> FakeGit {
         FakeGit::new()
-            .ok_in(
-                "/x",
-                r"config -f /x/.gitmodules --get-regexp ^submodule\..*\.path$",
-                "submodule.sub.path sub",
-            )
+            .ok_in("/x", &gm_regexp(), "submodule.sub.path sub")
             .ok_in("/x", "submodule status", " abc123 sub (heads/main)")
-            .ok_in(
-                "/x",
-                "config -f /x/.gitmodules --get submodule.sub.branch",
-                "main",
-            )
+            .ok_in("/x", &gm_branch("sub"), "main")
             .ok_in("/x", "rev-parse HEAD:sub", "abc123")
             .ok_in(
                 "/x/sub",
@@ -1601,7 +1610,7 @@ mod tests {
     #[test]
     fn submodule_pins_fails_on_child_with_no_declared_branch() {
         // The .branch key is absent ⇒ fail-closed (must be declarable).
-        let g = pins_happy().fail_in("/x", "config -f /x/.gitmodules --get submodule.sub.branch");
+        let g = pins_happy().fail_in("/x", &gm_branch("sub"));
         match submodule_pins_verdict(&g, d(), false) {
             PinsVerdict::Failing { problems } => {
                 assert!(problems[0].contains("no tracking branch declared"));
@@ -1630,11 +1639,7 @@ mod tests {
     fn submodule_pins_skips_uninitialized_child() {
         // Declared but uninitialized (status '-') ⇒ not checked ⇒ NotApplicable.
         let g = FakeGit::new()
-            .ok_in(
-                "/x",
-                r"config -f /x/.gitmodules --get-regexp ^submodule\..*\.path$",
-                "submodule.sub.path sub",
-            )
+            .ok_in("/x", &gm_regexp(), "submodule.sub.path sub")
             .ok_in("/x", "submodule status", "-abc123 sub");
         assert_eq!(
             submodule_pins_verdict(&g, d(), false),
