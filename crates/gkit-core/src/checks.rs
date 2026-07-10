@@ -479,8 +479,11 @@ impl PinsVerdict {
 ///    first (race-free vs [`crate::submodules::evaluate_tree`]'s per-repo fetch);
 ///    `--no-fetch` uses on-disk refs (same contract as R4/R6).
 pub fn submodule_pins_verdict(git: &dyn Git, dir: &Path, fetch: bool) -> PinsVerdict {
-    let gitmodules = dir.join(".gitmodules");
-    let gm = gitmodules.to_string_lossy().into_owned();
+    // `.gitmodules` is read as a path RELATIVE to `dir` — every `git.run(dir, …)` runs
+    // with `git -C <dir>`, so `-f .gitmodules` resolves under it. An absolute
+    // `dir.join(".gitmodules")` would carry backslashes on Windows, which git's
+    // `config -f` rejects — silently making R7 read nothing (NotApplicable) there.
+    const GITMODULES: &str = ".gitmodules";
     // Enumerate declared submodules (name → path) from .gitmodules. No file / no
     // submodules ⇒ the command fails ⇒ NotApplicable (nothing to verify).
     let map_out = git.run(
@@ -488,7 +491,7 @@ pub fn submodule_pins_verdict(git: &dyn Git, dir: &Path, fetch: bool) -> PinsVer
         &[
             "config",
             "-f",
-            &gm,
+            GITMODULES,
             "--get-regexp",
             r"^submodule\..*\.path$",
         ],
@@ -542,7 +545,7 @@ pub fn submodule_pins_verdict(git: &dyn Git, dir: &Path, fetch: bool) -> PinsVer
             &[
                 "config",
                 "-f",
-                &gm,
+                GITMODULES,
                 "--get",
                 &format!("submodule.{name}.branch"),
             ],
@@ -1541,28 +1544,22 @@ mod tests {
 
     // --- R7 submodule-pins ---
     //
-    // Commands run in dir `/x` (gitmodules at `d()/.gitmodules`) except show-ref /
-    // merge-base, which run in the child `/x/sub`. The `-f <path>` arg is built the
-    // SAME way the production code builds it — `d().join(".gitmodules")` — because
-    // `Path::join` yields `\` on Windows and FakeGit keys args verbatim (no separator
-    // normalization); hardcoding `/x/.gitmodules` would mismatch on Windows (this is
-    // the bug that reddened windows-latest CI on the first R7 push).
-    fn gm_regexp() -> String {
-        format!(
-            r"config -f {} --get-regexp ^submodule\..*\.path$",
-            d().join(".gitmodules").to_string_lossy()
-        )
+    // `.gitmodules` is read RELATIVE to the repo dir (the code runs `git -C <dir>
+    // config -f .gitmodules …`), so the stub arg has no path separators and is
+    // platform-independent — an absolute `dir.join(".gitmodules")` would carry `\` on
+    // Windows and git would reject it (the bug that broke R7 on windows-latest, where
+    // the read failed → NotApplicable → dangling pins went undetected). Commands run
+    // in dir `/x`; show-ref / merge-base run in the child `/x/sub`.
+    fn gm_regexp() -> &'static str {
+        r"config -f .gitmodules --get-regexp ^submodule\..*\.path$"
     }
     fn gm_branch(name: &str) -> String {
-        format!(
-            "config -f {} --get submodule.{name}.branch",
-            d().join(".gitmodules").to_string_lossy()
-        )
+        format!("config -f .gitmodules --get submodule.{name}.branch")
     }
 
     fn pins_happy() -> FakeGit {
         FakeGit::new()
-            .ok_in("/x", &gm_regexp(), "submodule.sub.path sub")
+            .ok_in("/x", gm_regexp(), "submodule.sub.path sub")
             .ok_in("/x", "submodule status", " abc123 sub (heads/main)")
             .ok_in("/x", &gm_branch("sub"), "main")
             .ok_in("/x", "rev-parse HEAD:sub", "abc123")
@@ -1639,7 +1636,7 @@ mod tests {
     fn submodule_pins_skips_uninitialized_child() {
         // Declared but uninitialized (status '-') ⇒ not checked ⇒ NotApplicable.
         let g = FakeGit::new()
-            .ok_in("/x", &gm_regexp(), "submodule.sub.path sub")
+            .ok_in("/x", gm_regexp(), "submodule.sub.path sub")
             .ok_in("/x", "submodule status", "-abc123 sub");
         assert_eq!(
             submodule_pins_verdict(&g, d(), false),
