@@ -436,7 +436,188 @@ pub fn base_sync_verdict(
     }
 }
 
-/// The five logoff checks, in run order, with stable `R<n>` ids. Single source of
+/// Outcome of R7 (`submodule-pins`): for the repo being evaluated, are the
+/// **committed pins** of its **direct** submodules durable — each reachable from
+/// `origin/<its .gitmodules branch>`? A dangling pin (on a branch that will be
+/// deleted) breaks a fresh recursive clone. Fail-closed: a submodule with no
+/// declared branch, or one whose declared `origin/<branch>` can't be found, fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinsVerdict {
+    /// The repo has no (initialized) submodules — nothing to verify (passes).
+    NotApplicable,
+    /// Every direct submodule's committed pin is on its declared branch (passes).
+    Ok,
+    /// One or more direct submodule pins can't be certified durable — each entry
+    /// names the offending submodule and why. Fails.
+    Failing { problems: Vec<String> },
+}
+
+impl PinsVerdict {
+    /// Did R7 pass? (`NotApplicable` — nothing to check — and `Ok` pass.)
+    pub fn passed(&self) -> bool {
+        matches!(self, PinsVerdict::NotApplicable | PinsVerdict::Ok)
+    }
+
+    /// One-line reason for a **failing** verdict (empty for passing ones) — the
+    /// `R7 reason` text at `logoff -vv`. Joins the per-submodule problems.
+    pub fn reason(&self) -> String {
+        match self {
+            PinsVerdict::Failing { problems } => problems.join("; "),
+            _ => String::new(),
+        }
+    }
+}
+
+/// 7. Submodule pins — for `dir`, verify each **direct** submodule's committed
+///    gitlink is reachable from `origin/<its .gitmodules branch>` (so it survives
+///    that branch being deleted). Only **initialized** direct submodules are
+///    checked (uninitialized ones aren't part of this working set); recursion is
+///    automatic because logoff evaluates every repo, so a nested submodule is
+///    verified by *its* immediate parent. Fail-closed: a submodule with **no**
+///    declared branch fails (can't verify), as does one whose `origin/<branch>`
+///    can't be located. When `fetch`, the child's declared branch is refreshed
+///    first (race-free vs [`crate::submodules::evaluate_tree`]'s per-repo fetch);
+///    `--no-fetch` uses on-disk refs (same contract as R4/R6).
+pub fn submodule_pins_verdict(git: &dyn Git, dir: &Path, fetch: bool) -> PinsVerdict {
+    let gitmodules = dir.join(".gitmodules");
+    let gm = gitmodules.to_string_lossy().into_owned();
+    // Enumerate declared submodules (name → path) from .gitmodules. No file / no
+    // submodules ⇒ the command fails ⇒ NotApplicable (nothing to verify).
+    let map_out = git.run(
+        dir,
+        &[
+            "config",
+            "-f",
+            &gm,
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+    );
+    if !map_out.success {
+        return PinsVerdict::NotApplicable;
+    }
+    let subs: Vec<(String, String)> = map_out
+        .stdout
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let key = it.next()?; // submodule.<name>.path
+            let path = it.next()?;
+            let name = key.strip_prefix("submodule.")?.strip_suffix(".path")?;
+            Some((name.to_string(), path.to_string()))
+        })
+        .collect();
+    if subs.is_empty() {
+        return PinsVerdict::NotApplicable;
+    }
+    // Authoritative initialized set (git submodule status; leading '-' = uninit).
+    // Read via `submodule status` rather than probing each dir, so an uninitialized
+    // (empty) submodule dir isn't mistaken for initialized by git walking upward.
+    let init: HashSet<String> = git
+        .run(dir, &["submodule", "status"])
+        .stdout
+        .lines()
+        .filter_map(|l| {
+            if l.starts_with('-') {
+                return None;
+            }
+            l[l.char_indices().nth(1).map(|(i, _)| i).unwrap_or(0)..]
+                .split_whitespace()
+                .nth(1)
+                .map(str::to_string)
+        })
+        .collect();
+
+    let mut problems = Vec::new();
+    let mut checked = 0usize;
+    for (name, path) in subs {
+        if !init.contains(&path) {
+            continue; // uninitialized — not part of this checkout, skip
+        }
+        checked += 1;
+        let child = dir.join(&path);
+        // Declared branch, raw — a missing key must NOT default to "main".
+        let bout = git.run(
+            dir,
+            &[
+                "config",
+                "-f",
+                &gm,
+                "--get",
+                &format!("submodule.{name}.branch"),
+            ],
+        );
+        if !bout.success {
+            problems.push(format!(
+                "{path}: no tracking branch declared in .gitmodules — add one \
+                 (git submodule set-branch) so the pin can be verified"
+            ));
+            continue;
+        }
+        let mut branch = bout.trimmed().to_string();
+        if branch == "." {
+            // Relative: track the superproject's own branch.
+            let cur = current_branch(git, dir);
+            if cur.is_empty() {
+                problems.push(format!(
+                    "{path}: .gitmodules branch is '.' but the superproject is detached — \
+                     can't resolve the tracked branch"
+                ));
+                continue;
+            }
+            branch = cur;
+        }
+        // The committed gitlink (what a fresh clone checks out).
+        let shaout = git.run(dir, &["rev-parse", &format!("HEAD:{path}")]);
+        if !shaout.success {
+            problems.push(format!("{path}: could not read the committed gitlink SHA"));
+            continue;
+        }
+        let sha = shaout.trimmed().to_string();
+        if fetch {
+            let _ = git.run(&child, &["fetch", "--quiet", "origin", &branch]);
+        }
+        let origin_ref = format!("origin/{branch}");
+        if !git
+            .run(
+                &child,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/remotes/{origin_ref}"),
+                ],
+            )
+            .success
+        {
+            problems.push(format!(
+                "{path}: declared branch '{branch}' has no {origin_ref} in the submodule — \
+                 fetch it or fix .gitmodules"
+            ));
+            continue;
+        }
+        if !git
+            .run(&child, &["merge-base", "--is-ancestor", &sha, &origin_ref])
+            .success
+        {
+            let short = &sha[..sha.len().min(8)];
+            problems.push(format!(
+                "{path}: pinned commit {short} is not on {origin_ref} — it will dangle if that \
+                 branch is deleted; merge it into {branch} or re-pin"
+            ));
+        }
+    }
+    if checked == 0 {
+        return PinsVerdict::NotApplicable; // all declared submodules uninitialized
+    }
+    if problems.is_empty() {
+        PinsVerdict::Ok
+    } else {
+        PinsVerdict::Failing { problems }
+    }
+}
+
+/// The seven logoff checks, in run order, with stable `R<n>` ids. Single source of
 /// truth for `logoff -vv` line prefixes and the `logoff -e` catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleId {
@@ -446,17 +627,19 @@ pub enum RuleId {
     NotBehindRemote,
     CorrectBranch,
     NotBehindBase,
+    SubmodulePins,
 }
 
 impl RuleId {
-    /// All six, in the order they run and print.
-    pub const ALL: [RuleId; 6] = [
+    /// All seven, in the order they run and print.
+    pub const ALL: [RuleId; 7] = [
         RuleId::Committed,
         RuleId::AllCommitsPushed,
         RuleId::BranchesHaveRemote,
         RuleId::NotBehindRemote,
         RuleId::CorrectBranch,
         RuleId::NotBehindBase,
+        RuleId::SubmodulePins,
     ];
 
     /// 1-based rule number (the `<n>` in `R<n>`).
@@ -468,6 +651,7 @@ impl RuleId {
             RuleId::NotBehindRemote => 4,
             RuleId::CorrectBranch => 5,
             RuleId::NotBehindBase => 6,
+            RuleId::SubmodulePins => 7,
         }
     }
 
@@ -485,6 +669,7 @@ impl RuleId {
             RuleId::NotBehindRemote => "not-behind-remote",
             RuleId::CorrectBranch => "correct-branch",
             RuleId::NotBehindBase => "not-behind-base",
+            RuleId::SubmodulePins => "submodule-pins",
         }
     }
 
@@ -515,6 +700,14 @@ impl RuleId {
                  rebase) or merged/stale (no unique commits, switch to base & delete). Integration \
                  branches are skipped; fail-closed on detached HEAD or a base whose ref can't be \
                  located. Suppress with git config gkit.allowDiverged true (still shown as a marker)"
+            }
+            RuleId::SubmodulePins => {
+                "every DIRECT submodule's committed pin (the gitlink) is reachable from \
+                 origin/<its .gitmodules branch>, so it won't dangle when that branch is deleted \
+                 (a fresh recursive clone would otherwise fail). Only initialized submodules are \
+                 checked; nested submodules are verified by their own immediate parent. \
+                 Fail-closed: a submodule with no declared branch, or one whose origin/<branch> \
+                 can't be found, fails"
             }
         }
     }
@@ -574,6 +767,18 @@ impl RuleId {
                     "PASS (tolerated, marked)",
                 ),
             ],
+            RuleId::SubmodulePins => &[
+                ("no submodules", "PASS (nothing to verify)"),
+                ("pin on origin/<declared branch>", "PASS (durable)"),
+                (
+                    "pin only on a feature branch, .gitmodules=main",
+                    "FAIL (dangling — merge or re-pin)",
+                ),
+                (
+                    "submodule with no branch in .gitmodules",
+                    "FAIL (declare a tracking branch)",
+                ),
+            ],
         }
     }
 
@@ -602,6 +807,10 @@ pub struct RepoStatus {
     /// Drives the `not_behind_base` pass/fail, the `-vv` `R6 reason`, and the
     /// default-level `gkit.allowDiverged` marker.
     pub base_sync: BaseSyncVerdict,
+    /// R7 (`submodule-pins`) verdict: are this repo's direct submodule pins each
+    /// reachable from `origin/<their .gitmodules branch>`? `NotApplicable` when the
+    /// repo has no (initialized) submodules.
+    pub pins: PinsVerdict,
     /// Which correct-branch rule applied (`gkit.solo` selects it). Surfaced in
     /// verbose only when [`BranchRule::Solo`] (the non-default rule).
     pub rule: BranchRule,
@@ -626,6 +835,7 @@ impl RepoStatus {
             branch_verdict: BranchVerdict::BaseUnresolved,
             base: ResolvedBase::unresolved(),
             base_sync: BaseSyncVerdict::NotApplicable,
+            pins: PinsVerdict::NotApplicable,
             rule: BranchRule::Team,
             problem: Some(reason.into()),
         }
@@ -640,6 +850,7 @@ impl RepoStatus {
             && self.not_behind_remote
             && self.correct_branch
             && self.base_sync.passed()
+            && self.pins.passed()
     }
 
     /// Pass/fail for a single rule (used by the `-vv` per-rule lines).
@@ -651,6 +862,7 @@ impl RepoStatus {
             RuleId::NotBehindRemote => self.not_behind_remote,
             RuleId::CorrectBranch => self.correct_branch,
             RuleId::NotBehindBase => self.base_sync.passed(),
+            RuleId::SubmodulePins => self.pins.passed(),
         }
     }
 
@@ -673,6 +885,7 @@ impl RepoStatus {
             }
             RuleId::CorrectBranch => self.branch_verdict.reason(),
             RuleId::NotBehindBase => self.base_sync.reason(),
+            RuleId::SubmodulePins => self.pins.reason(),
         })
     }
 }
@@ -690,6 +903,7 @@ pub fn evaluate(
     base: &ResolvedBase,
     solo: bool,
     allow_diverged: bool,
+    fetch: bool,
 ) -> RepoStatus {
     let rule = BranchRule::from_solo(solo);
     let verdict = match &base.name {
@@ -715,6 +929,7 @@ pub fn evaluate(
         branch_verdict: verdict,
         base: base.clone(),
         base_sync,
+        pins: submodule_pins_verdict(git, dir, fetch),
         rule,
         problem: None,
     }
@@ -958,6 +1173,35 @@ pub fn rule_report(
                 }
             }
         }
+        RuleId::SubmodulePins => {
+            // `-e` is a no-fetch deep dive (like the other rule reports).
+            let verdict = submodule_pins_verdict(git, dir, false);
+            match &verdict {
+                PinsVerdict::NotApplicable => {
+                    facts.push(("submodules".to_string(), "(none initialized)".to_string()));
+                    (true, "PASS — no submodule pins to verify".to_string())
+                }
+                PinsVerdict::Ok => {
+                    facts.push((
+                        "submodule pins".to_string(),
+                        "all on their declared branch".to_string(),
+                    ));
+                    (
+                        true,
+                        "PASS — every direct submodule pin is durable".to_string(),
+                    )
+                }
+                PinsVerdict::Failing { problems } => {
+                    for p in problems {
+                        facts.push(("dangling".to_string(), p.clone()));
+                    }
+                    (
+                        false,
+                        format!("FAIL — {} submodule pin(s) not durable", problems.len()),
+                    )
+                }
+            }
+        }
     };
     RuleReport {
         id,
@@ -1145,7 +1389,7 @@ mod tests {
             name: Some("dev".into()),
             source: crate::config::BaseSource::Config,
         };
-        let st = evaluate(&g, d(), &base, false, false);
+        let st = evaluate(&g, d(), &base, false, false, false);
         assert!(st.ok(), "expected all-clear, got {st:?}");
         assert_eq!(st.branch, "dev");
     }
@@ -1171,7 +1415,7 @@ mod tests {
                 "rev-list --left-right --count origin/feature-x...feature-x",
                 "0\t0",
             );
-        let st = evaluate(&g, d(), &ResolvedBase::unresolved(), false, false);
+        let st = evaluate(&g, d(), &ResolvedBase::unresolved(), false, false, false);
         assert!(!st.correct_branch);
         assert!(!st.ok());
     }
@@ -1267,7 +1511,7 @@ mod tests {
                 "rev-list --left-right --count origin/feature-x...feature-x",
                 "0\t0",
             );
-        let st = evaluate(&g, d(), &ResolvedBase::unresolved(), false, false);
+        let st = evaluate(&g, d(), &ResolvedBase::unresolved(), false, false, false);
         assert_eq!(st.branch_verdict, BranchVerdict::BaseUnresolved);
         assert_eq!(
             st.failure_reason(RuleId::CorrectBranch),
@@ -1280,17 +1524,122 @@ mod tests {
     #[test]
     fn rule_ids_are_stable_and_round_trip() {
         let nums: Vec<u8> = RuleId::ALL.iter().map(|r| r.num()).collect();
-        assert_eq!(nums, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(nums, vec![1, 2, 3, 4, 5, 6, 7]);
         for r in RuleId::ALL {
             assert_eq!(RuleId::from_num(r.num()), Some(r));
             assert_eq!(r.tag(), format!("R{}", r.num()));
             assert!(!r.key().is_empty() && !r.description().is_empty());
         }
         assert_eq!(RuleId::from_num(0), None);
-        assert_eq!(RuleId::from_num(7), None);
+        assert_eq!(RuleId::from_num(8), None);
         assert_eq!(RuleId::CorrectBranch.key(), "correct-branch");
         assert_eq!(RuleId::NotBehindBase.key(), "not-behind-base");
+        assert_eq!(RuleId::SubmodulePins.key(), "submodule-pins");
         assert_eq!(RuleId::from_num(6), Some(RuleId::NotBehindBase));
+        assert_eq!(RuleId::from_num(7), Some(RuleId::SubmodulePins));
+    }
+
+    // --- R7 submodule-pins ---
+    //
+    // Commands (all in dir `/x`, gitmodules at `/x/.gitmodules`) except show-ref /
+    // merge-base which run in the child `/x/sub`. A happy fixture:
+    fn pins_happy() -> FakeGit {
+        FakeGit::new()
+            .ok_in(
+                "/x",
+                r"config -f /x/.gitmodules --get-regexp ^submodule\..*\.path$",
+                "submodule.sub.path sub",
+            )
+            .ok_in("/x", "submodule status", " abc123 sub (heads/main)")
+            .ok_in(
+                "/x",
+                "config -f /x/.gitmodules --get submodule.sub.branch",
+                "main",
+            )
+            .ok_in("/x", "rev-parse HEAD:sub", "abc123")
+            .ok_in(
+                "/x/sub",
+                "show-ref --verify --quiet refs/remotes/origin/main",
+                "",
+            )
+            .ok_in("/x/sub", "merge-base --is-ancestor abc123 origin/main", "")
+    }
+
+    #[test]
+    fn submodule_pins_ok_when_all_reachable() {
+        assert_eq!(
+            submodule_pins_verdict(&pins_happy(), d(), false),
+            PinsVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn submodule_pins_not_applicable_without_submodules() {
+        // No .gitmodules ⇒ the --get-regexp command fails ⇒ NotApplicable.
+        let g = FakeGit::new();
+        assert_eq!(
+            submodule_pins_verdict(&g, d(), false),
+            PinsVerdict::NotApplicable
+        );
+    }
+
+    #[test]
+    fn submodule_pins_fails_on_dangling_child() {
+        // Everything resolves, but the pin isn't an ancestor of origin/main.
+        let g = pins_happy().fail_in("/x/sub", "merge-base --is-ancestor abc123 origin/main");
+        match submodule_pins_verdict(&g, d(), false) {
+            PinsVerdict::Failing { problems } => {
+                assert_eq!(problems.len(), 1);
+                assert!(problems[0].contains("sub"));
+                assert!(problems[0].contains("not on origin/main"));
+                assert!(problems[0].contains("dangle"));
+            }
+            other => panic!("expected Failing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submodule_pins_fails_on_child_with_no_declared_branch() {
+        // The .branch key is absent ⇒ fail-closed (must be declarable).
+        let g = pins_happy().fail_in("/x", "config -f /x/.gitmodules --get submodule.sub.branch");
+        match submodule_pins_verdict(&g, d(), false) {
+            PinsVerdict::Failing { problems } => {
+                assert!(problems[0].contains("no tracking branch declared"));
+                assert!(problems[0].contains("sub"));
+            }
+            other => panic!("expected Failing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submodule_pins_undeterminable_when_child_origin_branch_missing() {
+        // Declared branch has no origin/<branch> in the submodule ⇒ fail-closed.
+        let g = pins_happy().fail_in(
+            "/x/sub",
+            "show-ref --verify --quiet refs/remotes/origin/main",
+        );
+        match submodule_pins_verdict(&g, d(), false) {
+            PinsVerdict::Failing { problems } => {
+                assert!(problems[0].contains("has no origin/main"));
+            }
+            other => panic!("expected Failing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submodule_pins_skips_uninitialized_child() {
+        // Declared but uninitialized (status '-') ⇒ not checked ⇒ NotApplicable.
+        let g = FakeGit::new()
+            .ok_in(
+                "/x",
+                r"config -f /x/.gitmodules --get-regexp ^submodule\..*\.path$",
+                "submodule.sub.path sub",
+            )
+            .ok_in("/x", "submodule status", "-abc123 sub");
+        assert_eq!(
+            submodule_pins_verdict(&g, d(), false),
+            PinsVerdict::NotApplicable
+        );
     }
 
     #[test]
@@ -1314,7 +1663,7 @@ mod tests {
             name: Some("dev".into()),
             source: crate::config::BaseSource::Config,
         };
-        let st = evaluate(&g, d(), &base, false, false);
+        let st = evaluate(&g, d(), &base, false, false, false);
         assert!(st.failure_reason(RuleId::Committed).is_some());
         assert!(st.failure_reason(RuleId::AllCommitsPushed).is_none());
         assert!(st.failure_reason(RuleId::CorrectBranch).is_none());
@@ -1512,7 +1861,7 @@ mod tests {
                 "rev-list --left-right --count origin/feature-x...feature-x",
                 "0\t0",
             );
-        let st = evaluate(&g, d(), &ResolvedBase::unresolved(), false, false);
+        let st = evaluate(&g, d(), &ResolvedBase::unresolved(), false, false, false);
         assert!(!st.rule_passed(RuleId::NotBehindBase));
         assert!(st.failure_reason(RuleId::NotBehindBase).is_some());
     }

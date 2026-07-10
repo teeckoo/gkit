@@ -571,6 +571,98 @@ fn logoff_recurses_submodule_postorder() {
     );
 }
 
+// ---------------------------------------------------------------- R7 submodule pins
+
+#[test]
+fn r7_all_pins_on_declared_branch_pass() {
+    // Healthy: submodule pinned on its declared main → R7 passes on the parent.
+    let sup = repo_with_remote("r7-ok", "main");
+    add_submodule(&sup.work, "r7-ok-sub", "sub");
+    let o = gkit(
+        &sup.work,
+        &["logoff", "-v", "--no-fetch", sup.work.to_str().unwrap()],
+    );
+    assert_check(&o.stdout, &sup.work, "submodule-pins", "true");
+    assert_eq!(o.code, 0, "healthy pin should pass R7:\n{}", o.all());
+}
+
+#[test]
+fn r7_dangling_direct_submodule_pin_fails_on_parent_line() {
+    // The parent that OWNS the pin (the superproject) goes false; the submodule
+    // itself (a leaf) has no pins to check → its own R7 is a pass.
+    let sup = repo_with_remote("r7-dangle", "main");
+    let sub_path = sup.work.join("sub");
+    add_submodule_dangling(&sup.work, "r7-dangle-sub", "sub");
+    let o = gkit(
+        &sup.work,
+        &["logoff", "-vv", "--no-fetch", sup.work.to_str().unwrap()],
+    );
+    assert_check(&o.stdout, &sup.work, "R7 submodule-pins", "false");
+    assert_check(&o.stdout, &sub_path, "R7 submodule-pins", "true");
+    assert_contains(&o.all(), "not on origin/main");
+    assert_contains(&o.all(), "dangle");
+    assert_eq!(o.code, 1, "dangling pin must fail the run:\n{}", o.all());
+}
+
+#[test]
+fn r7_child_without_declared_branch_fails() {
+    // A submodule with no branch key in .gitmodules → fail-closed on the parent.
+    let sup = repo_with_remote("r7-nobranch", "main");
+    add_submodule_no_branch(&sup.work, "r7-nobranch-sub", "sub");
+    let o = gkit(
+        &sup.work,
+        &["logoff", "-vv", "--no-fetch", sup.work.to_str().unwrap()],
+    );
+    assert_check(&o.stdout, &sup.work, "R7 submodule-pins", "false");
+    assert_contains(&o.all(), "no tracking branch declared");
+    assert_eq!(o.code, 1, "undeclared branch must fail R7:\n{}", o.all());
+}
+
+#[test]
+fn r7_nested_dangling_pin_flagged_on_immediate_parent() {
+    // super → mid → leaf, with leaf pinned off its declared main. The IMMEDIATE
+    // parent (mid) owns the dangling pin, so mid's line goes false; super's own R7
+    // stays true (its direct child mid is pinned cleanly) — "direct submodules only,
+    // not submodule-submodules". The overall run still fails via aggregation.
+    let sup = repo_with_remote("r7-nested", "main");
+    add_nested_dangling_leaf(&sup.work, "r7-nested", "mid", "leaf");
+    let mid = sup.work.join("mid");
+    let o = gkit(
+        &sup.work,
+        &["logoff", "-vv", "--no-fetch", sup.work.to_str().unwrap()],
+    );
+    // (1) immediate parent mid is false, naming the leaf; (2) root's own R7 is true.
+    assert_check(&o.stdout, &mid, "R7 submodule-pins", "false");
+    assert_check(&o.stdout, &sup.work, "R7 submodule-pins", "true");
+    assert_contains(&o.all(), "leaf");
+    assert_contains(&o.all(), "not on origin/main");
+    // (3) overall run fails.
+    assert_eq!(
+        o.code,
+        1,
+        "nested dangling pin must fail the run:\n{}",
+        o.all()
+    );
+}
+
+#[test]
+fn r7_nested_all_pins_durable_pass() {
+    // (4) healthy variant: a fully-clean depth-2 tree passes R7 at every level.
+    let sup = repo_with_remote("r7-nested-ok", "main");
+    let leaf = add_nested_submodule(&sup.work, "r7-nested-ok", "mid", "leaf");
+    // submodule update leaves the leaf detached (fails R5); un-detach it so the only
+    // thing under test — R7 — is what a green/red result reflects.
+    git_ok(&leaf, &["checkout", "main"]);
+    let mid = sup.work.join("mid");
+    let o = gkit(
+        &sup.work,
+        &["logoff", "-v", "--no-fetch", sup.work.to_str().unwrap()],
+    );
+    assert_check(&o.stdout, &mid, "submodule-pins", "true");
+    assert_check(&o.stdout, &sup.work, "submodule-pins", "true");
+    assert_eq!(o.code, 0, "clean nested tree should pass:\n{}", o.all());
+}
+
 // ---------------------------------------------------------------- stmb
 
 #[test]

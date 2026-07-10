@@ -112,7 +112,7 @@ pub fn evaluate_tree<G: Git + Sync>(
                 let base = crate::config::resolve_base(git, &path, ovr);
                 let solo = crate::config::resolve_solo(git, &path);
                 let allow_diverged = crate::config::resolve_allow_diverged(git, &path);
-                checks::evaluate(git, &path, &base, solo, allow_diverged)
+                checks::evaluate(git, &path, &base, solo, allow_diverged, do_fetch)
             });
             handles.push((i, handle));
         }

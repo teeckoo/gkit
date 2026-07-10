@@ -44,6 +44,7 @@ pub fn print_verbose(entries: &[Entry], reasons: bool) {
         }
         emit_check(&p, s, RuleId::CorrectBranch, reasons);
         emit_check(&p, s, RuleId::NotBehindBase, reasons);
+        emit_check(&p, s, RuleId::SubmodulePins, reasons);
         // The `gkit.allowDiverged` marker rides the RESULT line at every level (the
         // one default/`-v` addition); reason lines stay `-vv`-only. Trailing field,
         // so RESULT's branch/bool columns don't shift.

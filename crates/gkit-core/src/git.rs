@@ -102,6 +102,22 @@ pub mod test_support {
             );
             self
         }
+
+        /// Register a failing response scoped to a specific directory — the
+        /// dir-scoped counterpart of [`fail`](Self::fail). Needed to override a
+        /// dir-scoped [`ok_in`](Self::ok_in), which a plain `fail` can't shadow
+        /// (`run` prefers the dir-scoped key).
+        pub fn fail_in(mut self, dir: &str, args: &str) -> Self {
+            self.responses.insert(
+                format!("{dir}\u{0}{args}"),
+                GitOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    success: false,
+                },
+            );
+            self
+        }
     }
 
     impl Git for FakeGit {

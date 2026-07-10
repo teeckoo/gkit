@@ -180,7 +180,9 @@ pub fn repo_with_remote(tag: &str, default_branch: &str) -> Repo {
 
 /// Add a real submodule to `super_work` from a fresh second bare repo, commit the
 /// gitlink + .gitmodules, push, and ensure the submodule is on its `main` branch
-/// (not detached). Returns the submodule's bare path.
+/// (not detached). Declares `branch = main` in `.gitmodules` (`-b main`) so the pin
+/// is on its tracked branch — an R7-clean, good-practice fixture. Returns the
+/// submodule's bare path.
 pub fn add_submodule(super_work: &Path, sub_tag: &str, path_in_super: &str) -> PathBuf {
     let sub = repo_with_remote(sub_tag, "main");
     git_ok(
@@ -190,6 +192,8 @@ pub fn add_submodule(super_work: &Path, sub_tag: &str, path_in_super: &str) -> P
             "protocol.file.allow=always",
             "submodule",
             "add",
+            "-b",
+            "main",
             &file_url(&sub.bare),
             path_in_super,
         ],
@@ -217,10 +221,19 @@ pub fn add_nested_submodule(
     let mid_url = file_url(&mid.bare);
     let af = "protocol.file.allow=always";
 
-    // mid contains leaf
+    // mid contains leaf (declare branch = main so the pin is R7-clean)
     git_ok(
         &mid.work,
-        &["-c", af, "submodule", "add", &leaf_url, leaf_path],
+        &[
+            "-c",
+            af,
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            &leaf_url,
+            leaf_path,
+        ],
     );
     git_ok(&mid.work.join(leaf_path), &["checkout", "main"]);
     git_ok(&mid.work, &["commit", "-m", "add leaf"]);
@@ -229,7 +242,16 @@ pub fn add_nested_submodule(
     // super contains mid (and, recursively, leaf)
     git_ok(
         super_work,
-        &["-c", af, "submodule", "add", &mid_url, mid_path],
+        &[
+            "-c",
+            af,
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            &mid_url,
+            mid_path,
+        ],
     );
     git_ok(
         super_work,
@@ -247,6 +269,134 @@ pub fn add_nested_submodule(
 /// pinned SHA, not a branch).
 pub fn detach_submodule(sub_work: &Path) {
     git_ok(sub_work, &["checkout", "--detach"]);
+}
+
+/// Like [`add_submodule`] but the committed pin is a commit on a **feature branch**
+/// that is NOT on the submodule's `origin/main`, while `.gitmodules` still declares
+/// `branch = main` — a **dangling pin** (R7 fails). Returns the submodule bare path.
+pub fn add_submodule_dangling(super_work: &Path, sub_tag: &str, path_in_super: &str) -> PathBuf {
+    let sub = repo_with_remote(sub_tag, "main");
+    // A commit that lives only on origin/feature, never on origin/main.
+    git_ok(&sub.work, &["checkout", "-b", "feature"]);
+    std::fs::write(sub.work.join("feat.txt"), "feature\n").unwrap();
+    git_ok(&sub.work, &["add", "."]);
+    git_ok(&sub.work, &["commit", "-m", "feature commit"]);
+    git_ok(&sub.work, &["push", "-u", "origin", "feature"]);
+    git_ok(&sub.work, &["checkout", "main"]);
+    let af = "protocol.file.allow=always";
+    git_ok(
+        super_work,
+        &[
+            "-c",
+            af,
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            &file_url(&sub.bare),
+            path_in_super,
+        ],
+    );
+    let subdir = super_work.join(path_in_super);
+    git_ok(&subdir, &["fetch", "origin"]);
+    git_ok(&subdir, &["checkout", "feature"]); // move working gitlink to the off-main commit
+    git_ok(super_work, &["add", path_in_super]); // stage the moved gitlink so it's committed
+    git_ok(
+        super_work,
+        &["commit", "-m", "pin submodule off its declared branch"],
+    );
+    git_ok(super_work, &["push", "origin", "HEAD"]);
+    sub.bare
+}
+
+/// Like [`add_submodule`] but WITHOUT declaring a `branch` in `.gitmodules` (no
+/// `-b`), so R7 fails fail-closed ("no tracking branch declared"). Pin is on main.
+pub fn add_submodule_no_branch(super_work: &Path, sub_tag: &str, path_in_super: &str) -> PathBuf {
+    let sub = repo_with_remote(sub_tag, "main");
+    git_ok(
+        super_work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &file_url(&sub.bare),
+            path_in_super,
+        ],
+    );
+    git_ok(&super_work.join(path_in_super), &["checkout", "main"]);
+    git_ok(
+        super_work,
+        &["commit", "-m", "add submodule (no declared branch)"],
+    );
+    git_ok(super_work, &["push", "origin", "HEAD"]);
+    sub.bare
+}
+
+/// Depth-2 chain `super → mid → leaf` where **mid pins leaf off leaf's declared
+/// `main`** (a dangling pin owned by the *immediate* parent `mid`), while `super`'s
+/// pin of `mid` is clean/durable. Returns the leaf's working path.
+pub fn add_nested_dangling_leaf(
+    super_work: &Path,
+    tag: &str,
+    mid_path: &str,
+    leaf_path: &str,
+) -> PathBuf {
+    let leaf = repo_with_remote(&format!("{tag}-leaf"), "main");
+    let mid = repo_with_remote(&format!("{tag}-mid"), "main");
+    let af = "protocol.file.allow=always";
+    // leaf: a feature commit not on origin/main
+    git_ok(&leaf.work, &["checkout", "-b", "feature"]);
+    std::fs::write(leaf.work.join("feat.txt"), "feature\n").unwrap();
+    git_ok(&leaf.work, &["add", "."]);
+    git_ok(&leaf.work, &["commit", "-m", "leaf feature"]);
+    git_ok(&leaf.work, &["push", "-u", "origin", "feature"]);
+    git_ok(&leaf.work, &["checkout", "main"]);
+    // mid contains leaf, declared main, but pinned at the off-main feature commit
+    git_ok(
+        &mid.work,
+        &[
+            "-c",
+            af,
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            &file_url(&leaf.bare),
+            leaf_path,
+        ],
+    );
+    let mid_leaf = mid.work.join(leaf_path);
+    git_ok(&mid_leaf, &["fetch", "origin"]);
+    git_ok(&mid_leaf, &["checkout", "feature"]);
+    git_ok(&mid.work, &["add", leaf_path]); // stage the moved gitlink
+    git_ok(
+        &mid.work,
+        &["commit", "-m", "pin leaf off its declared branch"],
+    );
+    git_ok(&mid.work, &["push", "origin", "HEAD"]);
+    // super contains mid (clean pin on mid/main), recursively init
+    git_ok(
+        super_work,
+        &[
+            "-c",
+            af,
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            &file_url(&mid.bare),
+            mid_path,
+        ],
+    );
+    git_ok(
+        super_work,
+        &["-c", af, "submodule", "update", "--init", "--recursive"],
+    );
+    git_ok(&super_work.join(mid_path), &["checkout", "main"]);
+    git_ok(super_work, &["commit", "-m", "add mid"]);
+    git_ok(super_work, &["push", "origin", "HEAD"]);
+    super_work.join(mid_path).join(leaf_path)
 }
 
 /// True if any line of `out` is `<path>\t<check>\t<value>` for `repo` — matched by

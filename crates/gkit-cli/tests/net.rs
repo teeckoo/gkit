@@ -255,18 +255,29 @@ fn net_logoff_submodule_recursion() {
         o.all()
     );
 
-    // Phase 2: put the submodule on its branch (as `gkit clone` would) -> clean
-    // recursion pass over an HTTPS-cloned submodule.
+    // Phase 2: put the submodule on its branch (as `gkit clone` would). The branch
+    // check (R5) now passes for both repos over an HTTPS-cloned submodule.
+    //
+    // NOTE: this fixture's `.gitmodules` declares NO `branch` for `basic`, so R7
+    // (submodule-pins) fail-closes on the SUPERPROJECT — "no tracking branch
+    // declared". The run is still exit 1, but for that specific, expected reason,
+    // not Phase 1's detached HEAD. (R7's *pass* path is covered by the hermetic
+    // suite; this real fixture can't be made R7-clean without an unpushed
+    // `.gitmodules` commit, which would trip R1/R2 instead.)
     git_ok(&basic, &["checkout", "-q", "master"]);
     let o = logoff_v(&sup);
     assert_check(&o.stdout, &basic, "correct-branch", "true");
     assert_check(&o.stdout, &sup, "correct-branch", "true");
+    assert_check(&o.stdout, &basic, "submodule-pins", "true"); // leaf: nothing to pin
+    assert_check(&o.stdout, &sup, "submodule-pins", "false"); // R7: basic has no declared branch
     assert_eq!(
         o.code,
-        0,
-        "super + on-branch submodule should pass:\n{}",
+        1,
+        "super fails R7 — `basic` declares no .gitmodules branch:\n{}",
         o.all()
     );
+    // The human-readable R7 reason (reason lines are `-vv` only).
+    assert_contains(&logoff_vv(&sup).all(), "no tracking branch declared");
 }
 
 /// Index of the `RESULT` line whose path's last component is `last` (for post-order

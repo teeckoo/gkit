@@ -29,9 +29,9 @@ In fleet mode each repo resolves its own base branch (`gkit.baseBranch`, then
 remote `origin/main`/`origin/master`). Exit is non-zero if any repo fails a check
 or any conf fails to parse.
 
-## The six checks
+## The seven checks
 
-For each repo and submodule, all must pass. Each rule has a stable id (`R1`..`R6`),
+For each repo and submodule, all must pass. Each rule has a stable id (`R1`..`R7`),
 shown as a line prefix at `-vv` and looked up with [`-e`](#explaining-the-rules):
 
 1. **R1 committed** — `git status -s` is empty.
@@ -92,6 +92,26 @@ shown as a line prefix at `-vv` and looked up with [`-e`](#explaining-the-rules)
    fail-closed cases (unresolved/absent base, detached) — those are config errors to
    fix, not divergence to tolerate.
 
+7. **R7 submodule-pins** — for each repo, are its **direct** submodules' committed
+   pins durable? A superproject records each submodule by **commit** (the gitlink),
+   not by branch. R7 checks that gitlink is **reachable from `origin/<the submodule's
+   `.gitmodules` branch>`** — i.e. it lives on the branch the superproject claims to
+   track. If not, the pin **dangles**: once that feature branch is squash-merged and
+   deleted, a fresh `git submodule update --init` can't find the commit and fails.
+
+   - Only **direct** submodules are checked, and the verdict attaches to the
+     **parent** that owns the pin. Nesting is automatic: a submodule-of-a-submodule is
+     verified by *its* immediate parent when that parent is itself evaluated, so the
+     failure surfaces on the line of whichever repo actually committed the bad pin.
+   - **Fail-closed**: a submodule with **no `branch` declared** in `.gitmodules` fails
+     (there's no tracked branch to certify the pin against — declare one with `git
+     submodule set-branch`), as does one whose `origin/<branch>` can't be located.
+   - Only **initialized** submodules are checked; a repo with none is not-applicable
+     (passes). There is **no** suppression flag — a dangling pin has no healthy state
+     to tolerate; the fix is to merge the submodule's work into its declared branch
+     (or deliberately re-point `.gitmodules`). Uses the submodule's own fresh
+     `origin/<branch>` (refreshed unless `--no-fetch`).
+
 ## Rule philosophy
 
 The checks follow a few deliberate principles — worth knowing, because they explain
@@ -116,6 +136,13 @@ The checks follow a few deliberate principles — worth knowing, because they ex
   (`origin/<branch>` — "did I pull my branch?"); R6 compares HEAD to the **integration
   base** (`dev`/`main` — "did my branch keep up with the trunk?"). Neither subsumes the
   other.
+- **R7 checks pins, and the defect attaches to the owner.** R1–R6 are about a repo's
+  *own* branch/commits; R7 is about the **pins that repo commits for its direct
+  submodules**. Because the bad pin is a fact of the *parent's* tree, R7 fails on the
+  **parent's** line — so `gkit logoff <superproject>` goes red directly, naming the
+  offending submodule. A defect deeper in the tree fails on its own immediate parent's
+  line; either way the **overall run** is non-zero if *any* repo fails (the exit code
+  aggregates every repo), so a nested failure never hides.
 - **`-vv` is the "why did it fail" view.** Per-failure `R<n> reason` lines live only at
   `-vv`; the bare `-v` scan and the default output stay pure pass/fail. The single
   exception is the `gkit.allowDiverged` marker, which rides the default line so a repo
@@ -142,7 +169,7 @@ field positions stay stable):
 ```
 
 `-v` — a pure pass/fail **scan**: one fact per line, path-first, tab-separated,
-fixed order. Just the six checks + `RESULT` (no contextual metadata):
+fixed order. Just the seven checks + `RESULT` (no contextual metadata):
 
 ```text
 /path/repo	committed	true
@@ -151,6 +178,7 @@ fixed order. Just the six checks + `RESULT` (no contextual metadata):
 /path/repo	not-behind-remote	true
 /path/repo	correct-branch	true
 /path/repo	not-behind-base	true
+/path/repo	submodule-pins	true
 /path/repo	RESULT	dev	false
 ```
 
@@ -209,7 +237,7 @@ Two forms, both exit `0` (informational, never the gate):
 Read-only; ignores paths and never touches git:
 
 ```sh
-gkit logoff -e      # R1..R6, one per line
+gkit logoff -e      # R1..R7, one per line
 ```
 
 **`-e <N>`** — a **repo-aware deep dive** on one rule: what it checks, *this repo's*
@@ -242,7 +270,7 @@ R5  correct-branch    [this repo: FAIL]
     detached HEAD                            FAIL (risky resting state)
 ```
 
-An out-of-range rule number (not `1`..`6`) errors with a non-zero exit.
+An out-of-range rule number (not `1`..`7`) errors with a non-zero exit.
 
 A path that **isn't a git repository** (or doesn't exist) **fails the gate** rather
 than passing — the reason is shown where the branch would be, so the line still
