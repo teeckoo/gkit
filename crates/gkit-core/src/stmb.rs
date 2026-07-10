@@ -4,8 +4,9 @@
 //! Port of the zsh `stmb`, with **proper, safe branch handling**: base is resolved
 //! (not hardcoded `dev`), and the feature branch is **deleted only when stmb has
 //! positively verified it is merged into base** — by reachability (merge-commit /
-//! fast-forward) *or* by patch-id equivalence (squash / rebase merge, where the
-//! commit hash changed but the changes are already in base). When it can't verify,
+//! fast-forward), patch-id equivalence (rebase / single-commit squash), *or* tree
+//! equality (multi-commit squash, where the commit hashes changed but the branch tip
+//! is byte-identical to base). When it can't verify,
 //! it **refuses** and tells you to discard the branch yourself with `git branch -D`,
 //! rather than offering a blunt force flag that trains people to always pass it.
 
@@ -19,9 +20,11 @@ pub enum MergeStatus {
     /// The feature tip is an ancestor of base — a normal merge-commit or
     /// fast-forward merge. Safe to delete; `git branch -d` agrees.
     Reachable,
-    /// The tip is *not* reachable from base, but every commit on the branch has an
-    /// equivalent patch already in base (squash- or rebase-merged). Safe to delete;
-    /// `git branch -d` would wrongly refuse, so `-D` is used after this verdict.
+    /// The tip is *not* reachable from base, but the branch's changes are already in
+    /// base — either every commit has an equivalent patch there (rebase / single-commit
+    /// squash) or the feature tip's tree is identical to base's (multi-commit squash,
+    /// where patch-ids no longer match). Safe to delete; `git branch -d` would wrongly
+    /// refuse, so `-D` is used after this verdict.
     Content,
     /// `unique` commit(s) on the branch have no equivalent in base — genuine
     /// unmerged work. stmb refuses to delete it.
@@ -45,8 +48,8 @@ impl MergeStatus {
                 "'{feature}' is fully merged into {base} (its commits are in {base}'s history)"
             ),
             MergeStatus::Content => format!(
-                "'{feature}' has no commits missing from {base} — its changes are already in \
-                 {base} (squash/rebase-merged)"
+                "'{feature}' introduces no changes not already in {base} — its work is already \
+                 there (squash/rebase-merged)"
             ),
             MergeStatus::Unmerged { unique } => {
                 format!("'{feature}' has {unique} commit(s) not present in {base} (by content)")
@@ -59,10 +62,12 @@ impl MergeStatus {
 }
 
 /// Decide whether `feature` is merged into `base`. Reachability first (catches
-/// merge-commit / fast-forward merges, where the tip lands in base's history),
-/// then patch-id equivalence (catches squash / rebase merges, where the commit
-/// hash changed but the diff is already in base). **Fail-closed**: any git error
-/// yields [`MergeStatus::Unknown`], never a vacuous "merged".
+/// merge-commit / fast-forward merges, where the tip lands in base's history), then
+/// patch-id equivalence (catches rebase / single-commit squash merges, where the
+/// commit hash changed but the diff is already in base), then tree equality (catches
+/// a multi-commit squash, where per-commit patch-ids no longer match but the branch
+/// tip's tree is identical to base's). **Fail-closed**: any git error yields
+/// [`MergeStatus::Unknown`], never a vacuous "merged".
 pub fn merge_status(git: &dyn Git, dir: &Path, base: &str, feature: &str) -> MergeStatus {
     // 1. Reachability: is the feature tip an ancestor of base?
     if git
@@ -91,7 +96,19 @@ pub fn merge_status(git: &dyn Git, dir: &Path, base: &str, feature: &str) -> Mer
     }
     match out.trimmed().parse::<u64>() {
         Ok(0) => MergeStatus::Content,
-        Ok(unique) => MergeStatus::Unmerged { unique },
+        Ok(unique) => {
+            // 3. Tree-equality fallback. Per-commit patch-id can't see a multi-commit
+            //    squash (N commits collapsed into one, hash/message changed), so it
+            //    reports the branch's commits as unique. But if the feature tip's tree
+            //    is *identical* to base's, every change is already in base — safe to
+            //    delete. `git diff --quiet` exits 0 iff the trees match (1 = differ,
+            //    >1 = error, both non-`success` ⇒ keep the fail-closed Unmerged verdict).
+            if git.run(dir, &["diff", "--quiet", base, feature]).success {
+                MergeStatus::Content
+            } else {
+                MergeStatus::Unmerged { unique }
+            }
+        }
         Err(_) => MergeStatus::Unknown(format!("unparseable rev-list output: {:?}", out.trimmed())),
     }
 }
@@ -156,16 +173,47 @@ mod tests {
 
     #[test]
     fn merge_status_unmerged_counts_unique_commits() {
+        // Patch-id finds unique commits AND the trees differ -> genuinely unmerged.
         let g = FakeGit::new()
             .fail("merge-base --is-ancestor feat main")
             .ok(
                 "rev-list --count --cherry-pick --right-only main...feat",
                 "2",
-            );
+            )
+            .fail("diff --quiet main feat");
         assert_eq!(
             merge_status(&g, d(), "main", "feat"),
             MergeStatus::Unmerged { unique: 2 }
         );
+    }
+
+    #[test]
+    fn merge_status_content_when_tree_identical_despite_patch_unique() {
+        // A multi-commit squash: not an ancestor, and per-commit patch-id reports the
+        // branch's 2 commits as unique (the squash commit's patch-id matches neither),
+        // but `git diff --quiet` succeeds -> the tip tree is identical to base -> merged.
+        let g = FakeGit::new()
+            .fail("merge-base --is-ancestor feat main")
+            .ok(
+                "rev-list --count --cherry-pick --right-only main...feat",
+                "2",
+            )
+            .ok("diff --quiet main feat", "");
+        assert_eq!(merge_status(&g, d(), "main", "feat"), MergeStatus::Content);
+    }
+
+    #[test]
+    fn merge_status_tree_fallback_only_fires_when_patch_unique() {
+        // Guard: the tree fallback is a *fallback*. When patch-id already reports 0
+        // unique commits, Content is returned without ever consulting `diff --quiet`
+        // (it isn't registered on the fake, so a stray call would fail the match).
+        let g = FakeGit::new()
+            .fail("merge-base --is-ancestor feat main")
+            .ok(
+                "rev-list --count --cherry-pick --right-only main...feat",
+                "0",
+            );
+        assert_eq!(merge_status(&g, d(), "main", "feat"), MergeStatus::Content);
     }
 
     #[test]

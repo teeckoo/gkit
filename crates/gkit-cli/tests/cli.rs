@@ -860,6 +860,69 @@ fn stmb_deletes_squash_merged_by_content() {
 }
 
 #[test]
+fn stmb_deletes_multi_commit_squash_by_tree() {
+    // Regression for the cc-sbt-builder-plugin case: a feature with *two* commits
+    // squashed into one on main. Per-commit patch-id can't match (the squash commit's
+    // patch equals neither original), so `rev-list --cherry-pick` reports both commits
+    // as unique — but the branch tip's tree is byte-identical to main. stmb must fall
+    // back to tree-equality and delete (via `branch -D`), not refuse.
+    let r = repo_with_remote("stmb-multi-squash", "main");
+    git_ok(&r.work, &["checkout", "-b", "feat-m"]);
+    std::fs::write(r.work.join("m1.txt"), "part one\n").unwrap();
+    git_ok(&r.work, &["add", "."]);
+    git_ok(&r.work, &["commit", "-m", "feature part 1"]);
+    std::fs::write(r.work.join("m2.txt"), "part two\n").unwrap();
+    git_ok(&r.work, &["add", "."]);
+    git_ok(&r.work, &["commit", "-m", "feature part 2"]);
+    // Squash both commits into a single, reworded commit on main.
+    git_ok(&r.work, &["checkout", "main"]);
+    git_ok(&r.work, &["merge", "--squash", "feat-m"]);
+    git_ok(
+        &r.work,
+        &["commit", "-m", "SCB squashed feat-m (2 commits)"],
+    );
+    // Back on the pre-squash feature branch — the real-world state.
+    git_ok(&r.work, &["checkout", "feat-m"]);
+    // Sanity: patch-id really does report the 2 commits as unique (so this test
+    // exercises the tree fallback, not the patch-id path).
+    assert_eq!(
+        git(
+            &r.work,
+            &[
+                "rev-list",
+                "--count",
+                "--cherry-pick",
+                "--right-only",
+                "main...feat-m",
+            ],
+        )
+        .stdout
+        .trim(),
+        "2",
+        "precondition: the multi-commit squash must defeat patch-id matching"
+    );
+
+    let o = gkit(
+        &r.work,
+        &["stmb", "--yes", "--base", "main", r.work.to_str().unwrap()],
+    );
+    assert_contains(&o.stdout, "squash/rebase-merged");
+    assert_contains(
+        &o.stdout,
+        "=> deleting 'feat-m' (verified merged by content)",
+    );
+    assert_contains(&o.stdout, "+ git branch -D feat-m");
+    assert!(
+        git(&r.work, &["branch", "--list", "feat-m"])
+            .stdout
+            .trim()
+            .is_empty(),
+        "feat-m should be deleted (tree identical to main):\n{}",
+        o.all()
+    );
+}
+
+#[test]
 fn stmb_recurses_into_submodule() {
     let sup = repo_with_remote("stmb-rsuper", "main");
     add_submodule(&sup.work, "stmb-rsub", "sub");

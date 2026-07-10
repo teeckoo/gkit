@@ -37,16 +37,22 @@ gkit stmb [path] [--base <b>] [--no-recursive] [-y|--yes] [--dry-run]
 
 Before deleting a feature branch, stmb **proves it is merged into base** and prints a
 readable reason + a one-line conclusion (`=> deleting …` / `=> NOT deleting …`). The
-check has two stages — base is pulled *first*, so both see fresh history:
+check has three stages — base is pulled *first*, so all of them see fresh history:
 
 1. **Reachability** — is the feature tip in base's history? Catches **merge-commit**
    and **fast-forward** merges. Deletes with `git branch -d` (git agrees).
 2. **Patch-id equivalence** — if not reachable, are all of the branch's commits already
-   in base *by content*? Catches **squash** and **rebase** merges (which rewrite the
-   commit hash, so reachability alone wrongly reports "not merged"). Deletes with
-   `git branch -D` — stmb has vouched for it via `git rev-list --cherry-pick`.
+   in base *by content*? Catches **rebase** and **single-commit squash** merges (which
+   rewrite the commit hash, so reachability alone wrongly reports "not merged"). Deletes
+   with `git branch -D` — stmb has vouched for it via `git rev-list --cherry-pick`.
+3. **Tree equality** — if patch-id still reports unique commits, is the feature tip's
+   tree *byte-identical* to base's (`git diff --quiet <base> <feature>`)? Catches a
+   **multi-commit squash**: several commits collapsed into one changes the combined
+   patch-id so it matches none of the originals, yet the branch introduces nothing not
+   already in base. Identical tree ⇒ zero unique content, so it deletes with `git
+   branch -D`. (This is exactly the by-hand `git diff` that comes back empty.)
 
-If **neither** holds — the branch has commits not in base, or stmb hits a git error —
+If **none** hold — the branch has commits *and* content not in base, or stmb hits a git error —
 it is **fail-closed**: stmb **refuses to delete**, explains why, and tells you to
 discard it yourself:
 
@@ -82,7 +88,7 @@ stmb plan (2 repo(s)):
 .:
   + git switch main
   + git pull --rebase origin main
-  'feat-x' has no commits missing from main — its changes are already in main (squash/rebase-merged)
+  'feat-x' introduces no changes not already in main — its work is already there (squash/rebase-merged)
   => deleting 'feat-x' (verified merged by content).
   + git branch -D feat-x
   + git remote prune origin
