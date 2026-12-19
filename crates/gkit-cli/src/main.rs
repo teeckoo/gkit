@@ -268,16 +268,34 @@ fn setup_insteadof(git_users: &str, cfg: &conf::CloneConf) {
         }
     }
 
-    // One namespace-scoped rule per distinct namespace, into the routing file.
-    for ns in clone::distinct_namespaces(cfg) {
-        let (key, val) = clone::insteadof_pair(&cfg.host, &hostname, &ns);
-        println!("+ git config -f {routing} --replace-all {key} {val}");
-        let out = git.run(
-            Path::new("."),
-            &["config", "-f", &routing, "--replace-all", &key, &val],
+    // An alias still pointing at Bitbucket's old ssh host cannot connect at all.
+    if hostname.eq_ignore_ascii_case(key::BITBUCKET_HOST) {
+        eprintln!(
+            "gkit: warning: ssh alias '{a}' has `HostName {old}`, which no longer accepts ssh \
+             (Bitbucket moved it to {new}) — run `gkit key add {a} --host {old}` to rewrite \
+             the block (the existing key is kept)",
+            a = cfg.host,
+            old = key::BITBUCKET_HOST,
+            new = key::BITBUCKET_SSH_HOST
         );
-        if !out.success {
-            eprintln!("gkit: warning: could not set {key}: {}", out.stderr.trim());
+    }
+
+    // One namespace-scoped rule per distinct namespace, into the routing file — with
+    // one value per canonical spelling of the host (Bitbucket has two), so a checked-in
+    // URL in either form routes through the alias. `--replace-all` resets the key to
+    // the first value, `--add` appends the rest: idempotent across runs.
+    for ns in clone::distinct_namespaces(cfg) {
+        for (i, canonical_host) in key::canonical_hosts(&hostname).iter().enumerate() {
+            let (key, val) = clone::insteadof_pair(&cfg.host, canonical_host, &ns);
+            let mode = if i == 0 { "--replace-all" } else { "--add" };
+            println!("+ git config -f {routing} {mode} {key} {val}");
+            let out = git.run(
+                Path::new("."),
+                &["config", "-f", &routing, mode, &key, &val],
+            );
+            if !out.success {
+                eprintln!("gkit: warning: could not set {key}: {}", out.stderr.trim());
+            }
         }
     }
 }
@@ -478,7 +496,8 @@ struct LogoffArgs {
     /// Skip fetching (root + submodules) before checking (faster / offline; R4/R6 then use local refs).
     #[arg(long)]
     no_fetch: bool,
-    /// Override the base branch (root only). Otherwise: gkit.baseBranch, then
+    /// Override the base branch (root only). Otherwise: a submodule's .gitmodules
+    /// branch, then gkit.baseBranch, then
     /// remote origin/main or origin/master.
     #[arg(long)]
     base_branch: Option<String>,
@@ -589,7 +608,8 @@ struct StmbArgs {
     /// Repository path (defaults to the current directory).
     #[arg(default_value = ".")]
     path: String,
-    /// Base branch to switch to (root only). Otherwise: gkit.baseBranch, then origin/HEAD.
+    /// Base branch to switch to (root only). Otherwise: a submodule's .gitmodules branch,
+    /// then gkit.baseBranch, then origin/HEAD.
     #[arg(long)]
     base: Option<String>,
     /// Only the top repo; don't recurse into submodules.
@@ -627,7 +647,9 @@ fn stmb_cmd(args: StmbArgs) -> ExitCode {
     };
 
     // Resolve each repo's OWN base — `--base` applies to the **root only**; every
-    // submodule resolves its own `gkit.baseBranch` → `origin/HEAD` (same as `logoff`).
+    // submodule resolves its own: the branch its parent's `.gitmodules` declares for it,
+    // then `gkit.baseBranch` → `origin/HEAD`. (`.gitmodules` first: `gkit.baseBranch` is
+    // often a blanket clone-time stamp that is wrong for a submodule tracking `dev`.)
     // A single tree-wide base would mis-handle a submodule that tracks a different
     // integration branch (e.g. one on `dev` while the root is on `main`): it would
     // switch that submodule onto the root's base and treat its real base as a deletable
@@ -906,6 +928,13 @@ fn key_add(a: KeyAddArgs) -> ExitCode {
         None if interactive => prompt_provider(),
         None => key::PROVIDERS[0].to_string(),
     };
+    // Bitbucket Cloud serves ssh on a different host than its menu entry / web
+    // name: write the one ssh can actually connect to.
+    let ssh_host = key::ssh_hostname(&host).to_string();
+    if ssh_host != host {
+        println!("note: {host} serves ssh on {ssh_host} — using that as HostName");
+    }
+    let host = ssh_host;
 
     let ssh = ssh_dir();
     let key_path = ssh.join(format!("id_{alias}"));
@@ -1059,6 +1088,15 @@ fn key_list() -> ExitCode {
         for (alias, identity) in hosts {
             println!("{alias:<20} {identity}");
         }
+    }
+    for alias in key::stale_bitbucket_aliases(&content) {
+        eprintln!(
+            "gkit: warning: '{alias}' has `HostName {old}`, which no longer accepts ssh \
+             (Bitbucket moved it to {new}) — run `gkit key add {alias} --host {old}` to \
+             rewrite the block (the existing key is kept)",
+            old = key::BITBUCKET_HOST,
+            new = key::BITBUCKET_SSH_HOST
+        );
     }
     ExitCode::SUCCESS
 }

@@ -122,7 +122,7 @@ any other hook.
 ### The ssh alias vs checked-in URLs (`insteadOf` routing)
 
 The conf's `host` is an **ssh Host alias** (`tlbb`) — purely *local key-selection*
-(`tlbb` ≡ `git@bitbucket.org` + `~/.ssh/id_tlbb`). It must **not** end up in checked-in
+(`tlbb` ≡ `git@ssh.bitbucket.org` + `~/.ssh/id_tlbb`). It must **not** end up in checked-in
 URLs: a teammate without that alias can't resolve `tlbb:org/repo.git`. So submodule URLs
 in `.gitmodules` should be **canonical** — `git@<hostname>:<ns>/repo.git` — and each gkit
 developer gets a local rewrite that routes them through the alias's key:

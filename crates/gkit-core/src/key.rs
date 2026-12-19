@@ -52,6 +52,56 @@ pub fn clipboard_candidates(os: &str) -> Vec<(&'static str, Vec<&'static str>)> 
 /// menu) lets the user type a custom/private hostname.
 pub const PROVIDERS: &[&str] = &["github.com", "bitbucket.org", "gitlab.com"];
 
+/// Bitbucket Cloud's web / canonical-URL host. It no longer accepts ssh
+/// connections: ssh moved to [`BITBUCKET_SSH_HOST`].
+pub const BITBUCKET_HOST: &str = "bitbucket.org";
+
+/// The host Bitbucket Cloud serves ssh on. A `Host` block must use this as its
+/// `HostName`; `bitbucket.org` answers ssh with "We have moved our SSH host to
+/// ssh.bitbucket.org" and closes the connection.
+pub const BITBUCKET_SSH_HOST: &str = "ssh.bitbucket.org";
+
+/// The hostname ssh must connect to for a provider host. Identity for every host
+/// except Bitbucket Cloud, whose ssh endpoint is a different name from the one in
+/// its menu entry and in older clone URLs. Applied by `key add` to whatever the
+/// user picked or typed, so a `Host` block never points at the dead endpoint.
+pub fn ssh_hostname(host: &str) -> &str {
+    if host.trim().eq_ignore_ascii_case(BITBUCKET_HOST) {
+        BITBUCKET_SSH_HOST
+    } else {
+        host
+    }
+}
+
+/// Every hostname a *canonical* `git@<host>:<ns>/repo.git` URL may carry for the
+/// provider behind `hostname`, so `clone` can write one `insteadOf` value per
+/// spelling. One entry for every host except Bitbucket Cloud, where checked-in
+/// URLs exist in both forms: `git@bitbucket.org:` (before the ssh move) and
+/// `git@ssh.bitbucket.org:` (after it). Accepts either Bitbucket name as input, so
+/// it does not matter which one the alias's `HostName` holds.
+pub fn canonical_hosts(hostname: &str) -> Vec<String> {
+    let h = hostname.trim();
+    if h.eq_ignore_ascii_case(BITBUCKET_HOST) || h.eq_ignore_ascii_case(BITBUCKET_SSH_HOST) {
+        vec![BITBUCKET_HOST.to_string(), BITBUCKET_SSH_HOST.to_string()]
+    } else {
+        vec![h.to_string()]
+    }
+}
+
+/// Aliases in `git_users` whose block still has `HostName bitbucket.org` — written
+/// before Bitbucket moved ssh to `ssh.bitbucket.org`. Every push, fetch and clone
+/// through such an alias fails until the block is regenerated (`gkit key add
+/// <alias> --host bitbucket.org` keeps the key and rewrites the block).
+pub fn stale_bitbucket_aliases(git_users: &str) -> Vec<String> {
+    list_hosts(git_users)
+        .into_iter()
+        .map(|(alias, _)| alias)
+        .filter(|alias| {
+            hostname_for(git_users, alias).is_some_and(|h| h.eq_ignore_ascii_case(BITBUCKET_HOST))
+        })
+        .collect()
+}
+
 /// Outcome of a provider-menu selection (the raw line the user typed).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProviderChoice {
@@ -170,7 +220,7 @@ pub fn list_hosts(git_users: &str) -> Vec<(String, String)> {
 
 /// The `HostName` of the `Host <alias>` block in `git_users`, or `None` if the alias
 /// has no block / no `HostName`. Lets `gkit clone` resolve an ssh alias (e.g. `tlbb`)
-/// to its real host (`bitbucket.org`) so it can write the namespace-scoped
+/// to its real host (`ssh.bitbucket.org`) so it can write the namespace-scoped
 /// `url."<alias>:<ns>/".insteadOf "git@<hostname>:<ns>/"` rewrite — keeping the alias
 /// out of checked-in URLs while still routing through the per-alias key.
 pub fn hostname_for(git_users: &str, alias: &str) -> Option<String> {
@@ -226,6 +276,46 @@ mod tests {
             provider_choice("git.mycorp.com"),
             ProviderChoice::Host("git.mycorp.com".into())
         );
+    }
+
+    #[test]
+    fn bitbucket_ssh_host_is_mapped_and_others_are_not() {
+        // The menu entry / a typed `bitbucket.org` → the host that serves ssh.
+        assert_eq!(ssh_hostname("bitbucket.org"), "ssh.bitbucket.org");
+        assert_eq!(ssh_hostname(" Bitbucket.org "), "ssh.bitbucket.org");
+        // Already the ssh host, and every other provider: unchanged.
+        assert_eq!(ssh_hostname("ssh.bitbucket.org"), "ssh.bitbucket.org");
+        assert_eq!(ssh_hostname("github.com"), "github.com");
+        assert_eq!(ssh_hostname("gitlab.com"), "gitlab.com");
+        assert_eq!(ssh_hostname("git.mycorp.com"), "git.mycorp.com");
+        // A self-hosted Bitbucket on its own domain is not Bitbucket Cloud.
+        assert_eq!(ssh_hostname("bitbucket.mycorp.com"), "bitbucket.mycorp.com");
+    }
+
+    #[test]
+    fn canonical_hosts_cover_both_bitbucket_spellings() {
+        let both = vec!["bitbucket.org".to_string(), "ssh.bitbucket.org".to_string()];
+        // Whichever name the alias's HostName holds, both URL spellings are routed.
+        assert_eq!(canonical_hosts("ssh.bitbucket.org"), both);
+        assert_eq!(canonical_hosts("bitbucket.org"), both);
+        // Every other host has exactly one spelling.
+        assert_eq!(
+            canonical_hosts("github.com"),
+            vec!["github.com".to_string()]
+        );
+        assert_eq!(
+            canonical_hosts("git.mycorp.com"),
+            vec!["git.mycorp.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn stale_bitbucket_aliases_are_found_per_block() {
+        let g = "Host ltlgh\n  HostName github.com\n  IdentityFile ~/.ssh/id_ltlgh\n\
+                 Host old\n  HostName bitbucket.org\n  IdentityFile ~/.ssh/id_old\n\
+                 Host new\n  HostName ssh.bitbucket.org\n  IdentityFile ~/.ssh/id_new\n";
+        assert_eq!(stale_bitbucket_aliases(g), vec!["old".to_string()]);
+        assert!(stale_bitbucket_aliases("").is_empty());
     }
 
     #[test]
@@ -336,9 +426,12 @@ mod tests {
         // Two aliases on the same host with different keys (the multi-client case):
         // each resolves its OWN HostName, scoped to its block.
         let g = "Host ltlgh\n  HostName github.com\n  IdentityFile ~/.ssh/id_ltlgh\n\
-                 Host tlbb\n  HostName bitbucket.org\n  IdentityFile ~/.ssh/id_tlbb\n";
+                 Host tlbb\n  HostName ssh.bitbucket.org\n  IdentityFile ~/.ssh/id_tlbb\n";
         assert_eq!(hostname_for(g, "ltlgh").as_deref(), Some("github.com"));
-        assert_eq!(hostname_for(g, "tlbb").as_deref(), Some("bitbucket.org"));
+        assert_eq!(
+            hostname_for(g, "tlbb").as_deref(),
+            Some("ssh.bitbucket.org")
+        );
         // unknown alias, or a block with no HostName → None
         assert_eq!(hostname_for(g, "nope"), None);
         assert_eq!(

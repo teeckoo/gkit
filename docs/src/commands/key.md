@@ -31,6 +31,14 @@ choose [1-4]:
 A bare Enter picks the default (github.com); option **4** (or any hostname typed
 directly) sets a custom/private host (e.g. `git.mycorp.com`).
 
+**Bitbucket Cloud:** ssh is served on `ssh.bitbucket.org`, not on `bitbucket.org`
+(which now refuses ssh with *"We have moved our SSH host to ssh.bitbucket.org"*).
+Picking or typing `bitbucket.org` therefore writes `HostName ssh.bitbucket.org`,
+and `add` prints a one-line note saying so. A block written by an older gkit still
+has `HostName bitbucket.org`: `gkit key list` and `gkit clone` warn about it, and
+`gkit key add <alias> --host bitbucket.org` rewrites the block while keeping the
+existing key.
+
 Then `add`:
 
 1. `ssh-keygen -t ed25519 -C <email> -f ~/.ssh/id_<alias>` (skipped if it exists).

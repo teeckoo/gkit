@@ -571,6 +571,52 @@ fn logoff_recurses_submodule_postorder() {
     );
 }
 
+#[test]
+fn logoff_submodule_base_comes_from_gitmodules_branch() {
+    // Submodule integrates on dev (.gitmodules `branch = dev`) but carries a blanket
+    // gkit.baseBranch=main. logoff must treat dev as its base: sitting on dev with a
+    // local branch unmerged into dev is unfinished work (R5 fails). With base=main,
+    // dev looked like a feature branch and R5 passed vacuously.
+    let sup = repo_with_remote("logoff-gitmodules-sup", "main");
+    add_submodule(&sup.work, "logoff-gitmodules-sub", "child");
+    let child = sup.work.join("child");
+    git_ok(&child, &["checkout", "-b", "dev"]);
+    git_ok(&child, &["push", "-u", "origin", "dev"]);
+    git_ok(&child, &["config", "gkit.baseBranch", "main"]);
+    git_ok(
+        &sup.work,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.child.branch",
+            "dev",
+        ],
+    );
+    git_ok(&sup.work, &["commit", "-am", "track dev"]);
+    git_ok(&sup.work, &["push"]);
+
+    let args = ["logoff", "-v", "--no-fetch", sup.work.to_str().unwrap()];
+    let vv = gkit(
+        &sup.work,
+        &["logoff", "-vv", "--no-fetch", sup.work.to_str().unwrap()],
+    );
+    assert_contains(&vv.stdout, "dev (from the parent's .gitmodules branch)");
+    let o = gkit(&sup.work, &args);
+    assert_check(&o.stdout, &child, "correct-branch", "true");
+
+    git_ok(&child, &["checkout", "-b", "wip"]);
+    std::fs::write(child.join("wip.txt"), "wip\n").unwrap();
+    git_ok(&child, &["add", "."]);
+    git_ok(&child, &["commit", "-m", "wip"]);
+    git_ok(&child, &["push", "-u", "origin", "wip"]);
+    git_ok(&child, &["checkout", "dev"]);
+
+    let o = gkit(&sup.work, &args);
+    assert_check(&o.stdout, &child, "correct-branch", "false");
+    assert_ne!(o.code, 0, "unmerged 'wip' must fail the gate:\n{}", o.all());
+}
+
 // ---------------------------------------------------------------- R7 submodule pins
 
 #[test]
@@ -816,8 +862,21 @@ fn stmb_resolves_submodule_base_per_repo_not_root() {
     // Root tracks main; a submodule tracks dev (gkit.baseBranch=dev) and sits on dev.
     // stmb must use the submodule's OWN base (dev), NOT the root's main — so it neither
     // switches the submodule onto main nor treats dev as a deletable feature.
+    // .gitmodules declares no branch here, so gkit.baseBranch is what decides.
     let sup = repo_with_remote("stmb-perbase-sup", "main");
     add_submodule(&sup.work, "stmb-perbase-sub", "child");
+    git_ok(
+        &sup.work,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--unset",
+            "submodule.child.branch",
+        ],
+    );
+    git_ok(&sup.work, &["commit", "-am", "no declared branch"]);
+    git_ok(&sup.work, &["push"]);
     let child = sup.work.join("child");
     git_ok(&child, &["checkout", "-b", "dev"]);
     git_ok(&child, &["push", "-u", "origin", "dev"]);
@@ -847,6 +906,56 @@ fn stmb_resolves_submodule_base_per_repo_not_root() {
             .trim(),
         "dev",
         "submodule should stay on its own base 'dev':\n{}",
+        o.all()
+    );
+}
+
+#[test]
+fn stmb_submodule_gitmodules_branch_outranks_base_branch_config() {
+    // The submodule sits on dev and the parent's .gitmodules declares `branch = dev`,
+    // but a blanket clone-time stamp left gkit.baseBranch=main in it. stmb must follow
+    // .gitmodules: keep it on dev, and not treat dev as a deletable feature.
+    let sup = repo_with_remote("stmb-gitmodules-sup", "main");
+    add_submodule(&sup.work, "stmb-gitmodules-sub", "child");
+    let child = sup.work.join("child");
+    git_ok(&child, &["checkout", "-b", "dev"]);
+    git_ok(&child, &["push", "-u", "origin", "dev"]);
+    git_ok(&child, &["config", "gkit.baseBranch", "main"]);
+    git_ok(
+        &sup.work,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.child.branch",
+            "dev",
+        ],
+    );
+    git_ok(&sup.work, &["commit", "-am", "track dev"]);
+    git_ok(&sup.work, &["push"]);
+
+    let o = gkit(
+        &sup.work,
+        &[
+            "stmb",
+            "--yes",
+            "--base",
+            "main",
+            sup.work.to_str().unwrap(),
+        ],
+    );
+    assert_contains(&o.stdout, "child  [on dev]  -> update 'dev' (pull)");
+    assert!(
+        !o.all().contains("delete 'dev'"),
+        "declared .gitmodules branch 'dev' must not be treated as a feature:\n{}",
+        o.all()
+    );
+    assert_eq!(
+        git(&child, &["symbolic-ref", "--short", "HEAD"])
+            .stdout
+            .trim(),
+        "dev",
+        "submodule should stay on its .gitmodules branch 'dev':\n{}",
         o.all()
     );
 }
@@ -1131,6 +1240,80 @@ fn clone_writes_namespace_scoped_insteadof_and_include() {
                                                         // ~/.gitconfig (isolated) now includes the routing file.
     let global = std::fs::read_to_string(home.join("gitconfig")).unwrap_or_default();
     assert_contains(&global, ".gitconfig-gkit");
+}
+
+#[test]
+fn clone_routes_both_bitbucket_url_spellings() {
+    // Bitbucket moved ssh from bitbucket.org to ssh.bitbucket.org, so checked-in
+    // canonical URLs exist in both forms: one alias must route both.
+    let (home, cf) = insteadof_fixture("io-bb", "bbalias", "ssh.bitbucket.org", "myns");
+    let o = gkit_home(&home, &["clone", "--no-direnv", &cf]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let routing = std::fs::read_to_string(home.join(".gitconfig-gkit")).unwrap_or_default();
+    assert_contains(&routing, "git@bitbucket.org:myns/");
+    assert_contains(&routing, "git@ssh.bitbucket.org:myns/");
+    // Idempotent: a second run leaves exactly one of each value.
+    let o = gkit_home(&home, &["clone", "--no-direnv", &cf]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let routing = std::fs::read_to_string(home.join(".gitconfig-gkit")).unwrap_or_default();
+    assert_eq!(
+        routing.matches("git@bitbucket.org:myns/").count(),
+        1,
+        "{routing}"
+    );
+    assert_eq!(
+        routing.matches("git@ssh.bitbucket.org:myns/").count(),
+        1,
+        "{routing}"
+    );
+}
+
+#[test]
+fn clone_warns_on_an_alias_still_on_the_old_bitbucket_ssh_host() {
+    let (home, cf) = insteadof_fixture("io-bb-old", "oldalias", "bitbucket.org", "myns");
+    let o = gkit_home(&home, &["clone", "--no-direnv", &cf]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_contains(&o.all(), "no longer accepts ssh");
+    assert_contains(&o.all(), "gkit key add oldalias --host bitbucket.org");
+    // Routing is still written for both spellings, so only the ssh block needs fixing.
+    let routing = std::fs::read_to_string(home.join(".gitconfig-gkit")).unwrap_or_default();
+    assert_contains(&routing, "git@bitbucket.org:myns/");
+    assert_contains(&routing, "git@ssh.bitbucket.org:myns/");
+}
+
+#[test]
+fn key_add_writes_the_bitbucket_ssh_host() {
+    let home = temp_dir("key-bb");
+    let o = gkit_home(
+        &home,
+        &[
+            "key",
+            "add",
+            "bbalias",
+            "--email",
+            "dev@example.com",
+            "--host",
+            "bitbucket.org",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_contains(&o.all(), "HostName ssh.bitbucket.org");
+    assert!(
+        !o.all().contains("HostName bitbucket.org"),
+        "the old ssh host must not be written:\n{}",
+        o.all()
+    );
+}
+
+#[test]
+fn key_list_warns_on_the_old_bitbucket_ssh_host() {
+    let home = temp_dir("key-bb-list");
+    write_git_users(&home, "oldalias", "bitbucket.org");
+    let o = gkit_home(&home, &["key", "list"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_contains(&o.all(), "oldalias");
+    assert_contains(&o.all(), "no longer accepts ssh");
 }
 
 #[test]

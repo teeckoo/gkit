@@ -25,8 +25,8 @@ gkit logoff --conf *.toml                 # every repo in the cwd's confs
 gkit logoff --conf ~/a/x.toml ~/b/y.toml  # confs from different directories
 ```
 
-In fleet mode each repo resolves its own base branch (`gkit.baseBranch`, then
-remote `origin/main`/`origin/master`). Exit is non-zero if any repo fails a check
+In fleet mode each repo resolves its own base branch (a submodule's `.gitmodules`
+branch, then `gkit.baseBranch`, then remote `origin/main`/`origin/master`). Exit is non-zero if any repo fails a check
 or any conf fails to parse.
 
 ## The seven checks
@@ -58,8 +58,10 @@ shown as a line prefix at `-vv` and looked up with [`-e`](#explaining-the-rules)
      unfinished/uncleaned work. Set `git config gkit.solo true` (per repo) or
      `git config --global gkit.solo true` (your default).
 
-   The base is resolved from `--base-branch` → `git config gkit.baseBranch` → a
-   remote-tracking branch (`origin/main`, else `origin/master`); `main`/`master` are
+   The base is resolved from `--base-branch` → for a submodule, the branch its parent
+   declares in `.gitmodules` → `git config gkit.baseBranch` → a remote-tracking branch
+   (`origin/main`, else `origin/master`). The `.gitmodules` branch outranks
+   `gkit.baseBranch` because the latter is often a blanket clone-time stamp; `main`/`master` are
    always integration too. If **none** of those yield a base (e.g. a single-branch
    clone of a feature branch), the base is **unresolved** and this check **fails**
    rather than passing vacuously. Set `git config gkit.baseBranch <b>` to fix.
@@ -225,7 +227,8 @@ output (on the RESULT line and the default line); the per-failure `R<n> reason`
 lines remain `-vv`-only — `-vv` is the "why did it fail" view.
 
 The `base-branch` line shows the resolved base **and how it was derived** —
-`(from --base-branch)`, `(from git config gkit.baseBranch)`, or
+`(from --base-branch)`, `(from the parent's .gitmodules branch)`,
+`(from git config gkit.baseBranch)`, or
 `(derived from remote origin/main)`; when it can't be resolved it reads
 `UNRESOLVED — …` and `correct-branch` is `false`.
 

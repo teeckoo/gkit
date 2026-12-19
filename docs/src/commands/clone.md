@@ -58,6 +58,21 @@ so git rewrites a canonical `git@bitbucket.org:codogenics/x.git` → `tlbb:codog
 the *same host* (different clients) each keep their own key. The hostname is resolved
 from the `Host <alias>` block gkit wrote in `~/.ssh/git_users`.
 
+**Bitbucket Cloud has two canonical spellings.** Its ssh host moved from `bitbucket.org`
+to `ssh.bitbucket.org`, so checked-in URLs exist as `git@bitbucket.org:<ns>/…` (older) and
+`git@ssh.bitbucket.org:<ns>/…` (newer). For a Bitbucket alias `gkit clone` writes **both**
+values under the one key (`--replace-all` for the first, `--add` for the second), whichever
+of the two names the alias's `HostName` holds:
+
+```sh
+git config -f ~/.gitconfig-gkit --replace-all url."tlbb:codogenics/".insteadOf "git@bitbucket.org:codogenics/"
+git config -f ~/.gitconfig-gkit --add         url."tlbb:codogenics/".insteadOf "git@ssh.bitbucket.org:codogenics/"
+```
+
+If the alias's block still says `HostName bitbucket.org`, clone also prints a warning: that
+host no longer accepts ssh, and `gkit key add <alias> --host bitbucket.org` rewrites the
+block.
+
 gkit writes these rules to a **gkit-owned file** (`~/.gitconfig-gkit`) and ensures one
 `[include]` line in `~/.gitconfig` — mirroring how it owns `~/.ssh/git_users` and adds
 one `Include` to `~/.ssh/config`. So the rules are **regenerable** (delete the file → a

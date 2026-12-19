@@ -13,8 +13,11 @@ gkit stmb [path] [--base <b>] [--no-recursive] [-y|--yes] [--dry-run]
 ## What it does
 
 1. Resolve each repo's **own** base: `--base` applies to the **root only**; every
-   submodule resolves its own `git config gkit.baseBranch` → `origin/HEAD` (the same
-   per-repo resolution `logoff` uses). This matters for a tree where a submodule tracks
+   submodule resolves its own: the branch its parent declares for it in `.gitmodules`
+   (`submodule.<name>.branch`), then `git config gkit.baseBranch` → `origin/HEAD` (`logoff` uses the same order). The
+   checked-in `.gitmodules` branch comes first because `gkit.baseBranch` is often a
+   blanket value stamped on every repo at clone time, which is wrong for a submodule
+   that integrates on another branch. This matters for a tree where a submodule tracks
    a *different* integration branch (e.g. one on `dev` while the root is on `main`): a
    single tree-wide base would switch that submodule onto the root's base and treat its
    real base as a deletable feature. A repo whose base can't be resolved is **skipped**
@@ -97,7 +100,8 @@ stmb plan (2 repo(s)):
 /home/you/work/repo  main  true
 ```
 
-Each repo resolves its own base from `git config gkit.baseBranch` (then `origin/HEAD`); the
+Each repo resolves its own base — a submodule from its `.gitmodules` branch first, then
+`git config gkit.baseBranch` (then `origin/HEAD`); the
 `[on <branch>]` prefix shows where each repo currently sits. `--base <b>` overrides the base
 for the **root only** (`gkit stmb --base dev`); submodules keep their own — so a submodule
 that tracks `dev` is updated on `dev`, not switched to the root's `main`.

@@ -2,9 +2,12 @@
 //! "the trunk" for the correct-branch check. Replaces the zsh's hardcoded
 //! `dev|main|master`. Resolution order:
 //!   1. explicit CLI `--base-branch`
-//!   2. per-repo `git config gkit.baseBranch`
-//!   3. a remote-tracking branch — `origin/main`, else `origin/master`
-//!   4. otherwise **unresolved**: a base couldn't be determined (e.g. a
+//!   2. for a submodule: the branch its parent declares for it in `.gitmodules`
+//!      (checked-in, so it outranks `gkit.baseBranch`, which is often a blanket
+//!      clone-time stamp that is wrong for a submodule integrating on e.g. `dev`)
+//!   3. per-repo `git config gkit.baseBranch`
+//!   4. a remote-tracking branch — `origin/main`, else `origin/master`
+//!   5. otherwise **unresolved**: a base couldn't be determined (e.g. a
 //!      single-branch clone of a feature branch). The correct-branch check then
 //!      fails rather than silently passing against the wrong base.
 
@@ -17,6 +20,8 @@ use std::path::Path;
 pub enum BaseSource {
     /// Explicit CLI `--base-branch`.
     Flag,
+    /// The parent superproject's `.gitmodules` (`submodule.<name>.branch`).
+    Gitmodules,
     /// `git config gkit.baseBranch`.
     Config,
     /// Derived from a remote-tracking branch (`origin/main`, else `origin/master`).
@@ -38,6 +43,12 @@ impl ResolvedBase {
         Self {
             name: Some(name.to_string()),
             source: BaseSource::Flag,
+        }
+    }
+    fn gitmodules(name: &str) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            source: BaseSource::Gitmodules,
         }
     }
     fn config(name: &str) -> Self {
@@ -64,6 +75,9 @@ impl ResolvedBase {
     pub fn describe(&self) -> String {
         match (&self.name, self.source) {
             (Some(b), BaseSource::Flag) => format!("{b} (from --base-branch)"),
+            (Some(b), BaseSource::Gitmodules) => {
+                format!("{b} (from the parent's .gitmodules branch)")
+            }
             (Some(b), BaseSource::Config) => format!("{b} (from git config gkit.baseBranch)"),
             (Some(b), BaseSource::Remote) => format!("{b} (derived from remote origin/{b})"),
             _ => "UNRESOLVED — gkit.baseBranch unset and no origin/main or origin/master \
@@ -80,6 +94,9 @@ pub fn resolve_base(git: &dyn Git, dir: &Path, cli_override: Option<&str>) -> Re
         if !b.is_empty() {
             return ResolvedBase::flag(b);
         }
+    }
+    if let Some(b) = declared_submodule_branch(git, dir) {
+        return ResolvedBase::gitmodules(&b);
     }
     let cfg = git.run(dir, &["config", "--get", "gkit.baseBranch"]);
     if cfg.success && !cfg.trimmed().is_empty() {
@@ -154,7 +171,8 @@ pub fn current_branch_opt(git: &dyn Git, dir: &Path) -> Option<String> {
 
 /// Resolve the base branch to *switch to* (for stmb). Unlike [`resolve_base`]
 /// this never falls back to HEAD (HEAD is the feature branch here): CLI override →
-/// `gkit.baseBranch` → `origin/HEAD` default branch. `None` if undeterminable.
+/// a submodule's `.gitmodules` branch → `gkit.baseBranch` → `origin/HEAD` default
+/// branch. `None` if undeterminable.
 pub fn resolve_switch_base(
     git: &dyn Git,
     dir: &Path,
@@ -164,6 +182,9 @@ pub fn resolve_switch_base(
         if !b.trim().is_empty() {
             return Some(b.trim().to_string());
         }
+    }
+    if let Some(b) = declared_submodule_branch(git, dir) {
+        return Some(b);
     }
     let cfg = git.run(dir, &["config", "--get", "gkit.baseBranch"]);
     if cfg.success && !cfg.trimmed().is_empty() {
@@ -177,6 +198,52 @@ pub fn resolve_switch_base(
         return head.trimmed().strip_prefix("origin/").map(str::to_string);
     }
     None
+}
+
+/// The branch `dir` is declared to track in its parent superproject's `.gitmodules`
+/// (`submodule.<name>.branch`). `None` when `dir` is not a submodule, or the parent
+/// declares no branch for it (no `main` default here — only an explicit declaration
+/// counts). Paths are compared as git prints them (forward slashes) and `.gitmodules`
+/// is read relative to the parent, so this is platform-independent.
+///
+/// Used ahead of `gkit.baseBranch` by [`resolve_base`] and [`resolve_switch_base`]:
+/// the latter is usually a blanket value stamped on every repo at clone time
+/// (`post-clone = ["git config gkit.baseBranch main"]`), so it can be wrong for a
+/// submodule that integrates on another branch (e.g. `dev`).
+pub fn declared_submodule_branch(git: &dyn Git, dir: &Path) -> Option<String> {
+    let parent = git.run(dir, &["rev-parse", "--show-superproject-working-tree"]);
+    let parent = parent.trimmed().to_string();
+    if parent.is_empty() {
+        return None;
+    }
+    let own = git.run(dir, &["rev-parse", "--show-toplevel"]);
+    let rel = own
+        .trimmed()
+        .strip_prefix(parent.as_str())?
+        .trim_start_matches('/')
+        .to_string();
+    let parent_dir = Path::new(&parent);
+    let paths = git.run(
+        parent_dir,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+    );
+    // Each line: `submodule.<name>.path <path>` (a name may itself contain dots/slashes).
+    let name = paths.stdout.lines().find_map(|l| {
+        let (key, path) = l.trim().split_once(' ')?;
+        (path.trim() == rel)
+            .then(|| key.strip_prefix("submodule.")?.strip_suffix(".path"))
+            .flatten()
+    })?;
+    let key = format!("submodule.{name}.branch");
+    let o = git.run(parent_dir, &["config", "-f", ".gitmodules", "--get", &key]);
+    let v = o.trimmed();
+    (o.success && !v.is_empty()).then(|| v.to_string())
 }
 
 #[cfg(test)]
